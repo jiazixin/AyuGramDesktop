@@ -159,18 +159,14 @@ DownloadManagerMtproto::DownloadManagerMtproto(not_null<ApiWrap*> api)
 	) | rpl::filter([](MTP::ShiftedDcId shiftedDcId) {
 		return MTP::isDownloadDcId(shiftedDcId);
 	}) | rpl::on_next([=](MTP::ShiftedDcId shiftedDcId) {
-		sessionTimedOut(
-			MTP::BareDcId(shiftedDcId),
-			MTP::GetDcIdShift(shiftedDcId) - MTP::kBaseDownloadDcShift);
+		handleTransportError(shiftedDcId, false);
 	}, _lifetime);
 
 	_api->instance().transportFloods(
 	) | rpl::filter([](MTP::ShiftedDcId shiftedDcId) {
 		return MTP::isDownloadDcId(shiftedDcId);
 	}) | rpl::on_next([=](MTP::ShiftedDcId shiftedDcId) {
-		sessionFlooded(
-			MTP::BareDcId(shiftedDcId),
-			MTP::GetDcIdShift(shiftedDcId) - MTP::kBaseDownloadDcShift);
+		handleTransportError(shiftedDcId, true);
 	}, _lifetime);
 }
 
@@ -221,10 +217,12 @@ auto DownloadManagerMtproto::liveStatus() const -> std::vector<DcStatus> {
 		const auto cooldownSec = cooldownMs
 			? int((cooldownMs + 999) / 1000)
 			: 0;
-		if (dc.totalRequested > 0 || cooldownSec > 0 || dc.floodCount > 0) {
+		if (dc.totalRequested > 0 || cooldownSec > 0) {
 			result.push_back(DcStatus{
 				.dcId = dcId,
-				.activeSessions = int(dc.sessions.size()),
+				.activeSessions = int(ranges::count_if(dc.sessions, [](const auto &s) {
+					return s.requested > 0;
+				})),
 				.maxSessions = maxSessions,
 				.inFlightBytes = std::max(dc.totalRequested, 0),
 				.cooldownSecondsLeft = cooldownSec,
@@ -304,6 +302,7 @@ bool DownloadManagerMtproto::trySendNextPart(MTP::DcId dcId, Queue &queue) {
 
 int DownloadManagerMtproto::changeRequestedAmount(
 		MTP::DcId dcId,
+		MTP::ShiftedDcId transport,
 		int index,
 		int delta) {
 	const auto i = _balanceData.find(dcId);
@@ -311,6 +310,7 @@ int DownloadManagerMtproto::changeRequestedAmount(
 	Assert(index < i->second.sessions.size());
 	const auto result = (i->second.sessions[index].requested += delta);
 	i->second.totalRequested += delta;
+	_transportLoad.change(transport, dcId, delta);
 	const auto findNonEmptySession = [](const DcBalanceData &data) {
 		using namespace rpl::mappers;
 		return ranges::find_if(
@@ -422,6 +422,21 @@ int DownloadManagerMtproto::chooseSessionIndex(
 	}
 	Assert(bestIndex >= 0);
 	return bestIndex;
+}
+
+void DownloadManagerMtproto::handleTransportError(
+		MTP::ShiftedDcId transport,
+		bool flooded) {
+	// A CDN connection can serve downloads charged to several origin DCs.
+	// Snapshot owners before removing sessions and rescheduling requests.
+	const auto index = MTP::GetDcIdShift(transport) - MTP::kBaseDownloadDcShift;
+	for (const auto dcId : _transportLoad.owners(transport)) {
+		if (flooded) {
+			sessionFlooded(dcId, index);
+		} else {
+			sessionTimedOut(dcId, index);
+		}
+	}
 }
 
 void DownloadManagerMtproto::sessionTimedOut(MTP::DcId dcId, int index) {
@@ -715,12 +730,10 @@ void DownloadMtprotoTask::removeSession(int sessionIndex) {
 }
 
 mtpRequestId DownloadMtprotoTask::sendRequest(
-		const RequestData &requestData) {
+		const RequestData &requestData,
+		MTP::ShiftedDcId shiftedDcId) {
 	const auto offset = requestData.offset;
 	const auto limit = Storage::kDownloadPartSize;
-	const auto shiftedDcId = MTP::downloadDcId(
-		_cdnDcId ? _cdnDcId : dcId(),
-		requestData.sessionIndex);
 	if (_cdnDcId) {
 		return api().request(MTPupload_GetCdnFile(
 			MTP_bytes(_cdnToken),
@@ -800,7 +813,10 @@ bool DownloadMtprotoTask::setWebFileSizeHook(int64 size) {
 }
 
 void DownloadMtprotoTask::makeRequest(const RequestData &requestData) {
-	placeSentRequest(sendRequest(requestData), requestData);
+	const auto shiftedDcId = MTP::downloadDcId(
+		_cdnDcId ? _cdnDcId : dcId(),
+		requestData.sessionIndex);
+	placeSentRequest(sendRequest(requestData, shiftedDcId), shiftedDcId, requestData);
 }
 
 void DownloadMtprotoTask::requestMoreCdnFileHashes() {
@@ -820,7 +836,7 @@ void DownloadMtprotoTask::requestMoreCdnFileHashes() {
 	}).fail([=](const MTP::Error &error, mtpRequestId id) {
 		cdnPartFailed(error, id);
 	}).toDC(shiftedDcId).send();
-	placeSentRequest(_cdnHashesRequestId, requestData);
+	placeSentRequest(_cdnHashesRequestId, shiftedDcId, requestData);
 }
 
 void DownloadMtprotoTask::normalPartLoaded(
@@ -875,7 +891,7 @@ void DownloadMtprotoTask::cdnPartLoaded(const MTPupload_CdnFile &result, mtpRequ
 		}).fail([=](const MTP::Error &error, mtpRequestId id) {
 			cdnPartFailed(error, id);
 		}).toDC(shiftedDcId).send();
-		placeSentRequest(requestId, requestData);
+		placeSentRequest(requestId, shiftedDcId, requestData);
 	}, [&](const MTPDupload_cdnFile &data) {
 		const auto requestData = finishSentRequest(
 			requestId,
@@ -1004,6 +1020,7 @@ void DownloadMtprotoTask::getCdnFileHashesDone(
 
 void DownloadMtprotoTask::placeSentRequest(
 		mtpRequestId requestId,
+		MTP::ShiftedDcId transport,
 		const RequestData &requestData) {
 	if (_sentRequests.empty()) {
 		subscribeToNonPremiumLimit();
@@ -1011,6 +1028,7 @@ void DownloadMtprotoTask::placeSentRequest(
 
 	const auto amount = _owner->changeRequestedAmount(
 		dcId(),
+		transport,
 		requestData.sessionIndex,
 		Storage::kDownloadPartSize);
 	const auto &[i, ok1] = _sentRequests.emplace(requestId, requestData);
@@ -1018,6 +1036,7 @@ void DownloadMtprotoTask::placeSentRequest(
 		requestData.offset,
 		requestId);
 
+	i->second.transport = transport;
 	i->second.requestedInSession = amount;
 	i->second.sent = crl::now();
 
@@ -1055,6 +1074,7 @@ auto DownloadMtprotoTask::finishSentRequest(
 	const auto result = it->second;
 	_owner->changeRequestedAmount(
 		dcId(),
+		result.transport,
 		result.sessionIndex,
 		-Storage::kDownloadPartSize);
 	_sentRequests.erase(it);

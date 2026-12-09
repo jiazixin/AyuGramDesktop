@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/phone_click_handler.h"
 #include "data/data_chat_participant_status.h"
 #include "history/history_item_helpers.h"
+#include "history/history_selection_range.h"
 #include "history/view/controls/history_view_forward_panel.h"
 #include "history/view/controls/history_view_draft_options.h"
 #include "history/view/controls/history_view_suggest_options.h"
@@ -6349,10 +6350,12 @@ void HistoryInner::fetchShiftRangePage(
 					&& item->id < hiId) {
 					const auto wasSelected = isSelectedAsGroup(&_selected, item);
 					const auto beforeSize = _selected.size();
-					changeSelectionAsGroup(
-						&_selected,
-						item,
-						SelectAction::Select);
+					const auto group = owner.groups().find(item);
+					if (HistoryView::AlbumCrossesRange(group, loId, hiId)) {
+						changeSelection(&_selected, item, SelectAction::Select);
+					} else {
+						changeSelectionAsGroup(&_selected, item, SelectAction::Select);
+					}
 					if (int(_selected.size()) >= MaxSelectedItems) {
 						hitLimit = true;
 						break;
@@ -6479,48 +6482,27 @@ void HistoryInner::selectShiftRange(
 	if (!_shiftSelectionAnchor) {
 		_shiftSelectionAnchor = anchor;
 	}
-	if (!asGroup
-		&& anchor->groupId()
-		&& anchor->groupId() == target->groupId()) {
-		if (const auto group = session().data().groups().find(target)) {
-			const auto anchorIt = ranges::find(group->items, not_null{ anchor });
-			const auto targetIt = ranges::find(group->items, target);
-			if (anchorIt != end(group->items) && targetIt != end(group->items)) {
-				const auto fromIt = std::min(anchorIt, targetIt);
-				const auto toIt = std::max(anchorIt, targetIt);
-				for (auto i = fromIt;; ++i) {
-					if (int(_selected.size()) >= MaxSelectedItems) {
-						break;
-					}
-					changeSelection(&_selected, *i, SelectAction::Select);
-					if (i == toIt) {
-						break;
-					}
-				}
-				return;
-			}
-		}
-	}
+	const auto select = [&](not_null<HistoryItem*> item) {
+		HistoryView::SelectShiftRangeItem(item, not_null{ anchor }, target, asGroup, [&](auto member) {
+			return session().data().groups().find(member);
+		}, [&](auto member) {
+			changeSelection(&_selected, member, SelectAction::Select);
+		}, [&](auto member) {
+			changeSelectionAsGroup(&_selected, member, SelectAction::Select);
+		});
+	};
 	const auto anchorView = viewByItem(anchor);
 	const auto targetView = viewByItem(target);
 	if (!anchorView || !anchorView->block() || !targetView || !targetView->block()) {
-		if (isSelectedAsGroup(&_selected, anchor) || anchor->groupId() != target->groupId()) {
-			changeSelectionAsGroup(&_selected, anchor, SelectAction::Select);
-		} else {
-			changeSelection(&_selected, anchor, SelectAction::Select);
-		}
-		if (asGroup) {
-			changeSelectionAsGroup(&_selected, target, SelectAction::Select);
-		} else {
-			changeSelection(&_selected, target, SelectAction::Select);
-		}
+		select(anchor);
+		select(target);
 		if (anchor->history() == target->history()
 			&& IsServerMsgId(anchor->id)
 			&& IsServerMsgId(target->id)) {
 			const auto history = target->history();
 			const auto loId = std::min(anchor->id, target->id);
 			const auto hiId = std::max(anchor->id, target->id);
-			const auto targetGroupId = (!asGroup) ? target->groupId() : MessageGroupId();
+
 			for (const auto &block : history->blocks) {
 				for (const auto &view : block->messages) {
 					const auto item = view->data();
@@ -6528,17 +6510,7 @@ void HistoryInner::selectShiftRange(
 						if (int(_selected.size()) >= MaxSelectedItems) {
 							break;
 						}
-						if (targetGroupId && item->groupId() == targetGroupId) {
-							changeSelection(
-								&_selected,
-								item,
-								SelectAction::Select);
-						} else {
-							changeSelectionAsGroup(
-								&_selected,
-								item,
-								SelectAction::Select);
-						}
+						select(item);
 					}
 				}
 				if (int(_selected.size()) >= MaxSelectedItems) {
@@ -6547,25 +6519,9 @@ void HistoryInner::selectShiftRange(
 			}
 			_widget->updateTopBarSelection();
 			update();
-			auto fetchLoId = loId;
-			auto fetchHiId = hiId;
-			if (targetGroupId) {
-				if (const auto group = session().data().groups().find(target)) {
-					for (const auto &other : group->items) {
-						if (!IsServerMsgId(other->id)) {
-							continue;
-						}
-						if (target->id == hiId && other->id < fetchHiId) {
-							fetchHiId = other->id;
-						} else if (target->id == loId && other->id > fetchLoId) {
-							fetchLoId = other->id;
-						}
-					}
-				}
-			}
-			if (fetchLoId.bare + 1 < fetchHiId.bare
+			if (loId.bare + 1 < hiId.bare
 				&& int(_selected.size()) < MaxSelectedItems) {
-				fetchShiftRange(history->peer, fetchLoId, fetchHiId);
+				fetchShiftRange(history->peer, loId, hiId);
 			}
 		}
 		return;
@@ -6579,23 +6535,13 @@ void HistoryInner::selectShiftRange(
 	const auto fromItem = fromView->indexInBlock();
 	const auto toBlock = toView->block()->indexInHistory();
 	const auto toItem = toView->indexInBlock();
-	const auto targetGroupId = (!asGroup) ? target->groupId() : MessageGroupId();
+
 	const auto addRange = [&](
 			not_null<History*> history,
 			int fromblock,
 			int fromitem,
 			int toblock,
 			int toitem) {
-		if (!targetGroupId) {
-			addSelectionRange(
-				&_selected,
-				history,
-				fromblock,
-				fromitem,
-				toblock,
-				toitem);
-			return;
-		}
 		if (fromblock >= 0 && fromitem >= 0 && toblock >= 0 && toitem >= 0) {
 			for (; fromblock <= toblock; ++fromblock) {
 				auto block = history->blocks[fromblock].get();
@@ -6604,14 +6550,7 @@ void HistoryInner::selectShiftRange(
 					: (toitem + 1);
 				for (; fromitem < cnt; ++fromitem) {
 					const auto item = block->messages[fromitem]->data();
-					if (item->groupId() == targetGroupId) {
-						changeSelection(&_selected, item, SelectAction::Select);
-					} else {
-						changeSelectionAsGroup(
-							&_selected,
-							item,
-							SelectAction::Select);
-					}
+					select(item);
 					if (int(_selected.size()) >= MaxSelectedItems) {
 						return;
 					}
@@ -6705,6 +6644,7 @@ void HistoryInner::changeAccessibilitySelection(
 	if (selecting && hasSelectRestriction()) {
 		return;
 	}
+	cancelShiftRangeFetch();
 	// Detect the change by container size, not by the group membership
 	// flip: deselecting a partially selected album really mutates the
 	// selection while isSelectedAsGroup() stays false both before and

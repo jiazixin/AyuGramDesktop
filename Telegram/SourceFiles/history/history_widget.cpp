@@ -6213,6 +6213,10 @@ void HistoryWidget::reportSelectedMessages() {
 		return;
 	}
 	const auto ids = _list->getSelectedItems();
+	if (ids.size() > Api::kMaxReportItems) {
+		controller()->showToast(tr::lng_report_selection_limit(tr::now));
+		return;
+	}
 	const auto done = _chooseForReport->callback;
 	clearSelected();
 	controller()->clearChooseReportMessages();

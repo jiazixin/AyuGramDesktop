@@ -1319,6 +1319,7 @@ PRIVATE
     history/history_item_edition.h
     history/history_item_helpers.cpp
     history/history_item_helpers.h
+    history/history_selection_range.h
     history/history_item_reply_markup.cpp
     history/history_item_reply_markup.h
     history/history_item_text.cpp
@@ -2066,6 +2067,7 @@ PRIVATE
     storage/details/storage_settings_scheme.h
     storage/download_manager_mtproto.cpp
     storage/download_manager_mtproto.h
+    storage/download_transport_load.h
     storage/file_download.cpp
     storage/file_download.h
     storage/file_download_mtproto.cpp

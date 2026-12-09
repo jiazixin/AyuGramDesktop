@@ -60,7 +60,7 @@ constexpr auto kMaxVideoParts = 128;
 		const auto inFlightMb = dc.inFlightBytes / (1024.0 * 1024.0);
 		if (dc.cooldownSecondsLeft > 0) {
 			lines.push_back(
-				u"DC%1：%2/%3 路  在途 %4 MB  ⚠ -429 冷却中（剩余 %5s，累计 %6 次）"_q
+				u"DC%1：%2/%3 路有在途请求  在途 %4 MB  ⚠ -429 冷却中（剩余 %5s，累计 %6 次）"_q
 					.arg(dc.dcId)
 					.arg(dc.activeSessions)
 					.arg(dc.maxSessions)
@@ -69,7 +69,7 @@ constexpr auto kMaxVideoParts = 128;
 					.arg(dc.floodCount));
 		} else if (dc.floodCount > 0) {
 			lines.push_back(
-				u"DC%1：%2/%3 路  在途 %4 MB  正常（累计 -429：%5 次）"_q
+				u"DC%1：%2/%3 路有在途请求  在途 %4 MB  正常（累计 -429：%5 次）"_q
 					.arg(dc.dcId)
 					.arg(dc.activeSessions)
 					.arg(dc.maxSessions)
@@ -77,7 +77,7 @@ constexpr auto kMaxVideoParts = 128;
 					.arg(dc.floodCount));
 		} else {
 			lines.push_back(
-				u"DC%1：%2/%3 路  在途 %4 MB  正常"_q
+				u"DC%1：%2/%3 路有在途请求  在途 %4 MB  正常"_q
 					.arg(dc.dcId)
 					.arg(dc.activeSessions)
 					.arg(dc.maxSessions)

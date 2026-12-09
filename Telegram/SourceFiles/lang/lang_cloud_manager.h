@@ -59,6 +59,7 @@ private:
 	Pack packTypeFromId(const QString &id) const;
 	void requestLangPackDifference(Pack pack);
 	bool canApplyWithoutRestart(const QString &id) const;
+	void cancelAutomaticLanguageSwitch();
 	void performSwitchToCustom();
 	void performSwitch(const Language &data);
 	void performSwitchAndAddToRecent(const Language &data);
@@ -94,6 +95,7 @@ private:
 	QString _switchingToLanguageId;
 	bool _switchingToLanguageWarning = false;
 	int _defaultChineseAttempt = 0;
+	uint64 _languageChoiceGeneration = 0;
 
 	mtpRequestId _getKeysForSwitchRequestId = 0;
 

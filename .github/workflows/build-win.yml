@@ -8,7 +8,9 @@ on:
     paths:
       - 'Telegram/CMakeLists.txt'
       - 'Telegram/SourceFiles/**'
+      - 'Telegram/Resources/**'
       - 'Telegram/build/prepare/**'
+      - 'Telegram/build/version'
       - '.github/workflows/build-win.yml'
 
 permissions:

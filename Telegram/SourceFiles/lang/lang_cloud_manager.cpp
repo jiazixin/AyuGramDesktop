@@ -419,15 +419,28 @@ bool CloudManager::canApplyWithoutRestart(const QString &id) const {
 	return Core::App().canApplyLangPackWithoutRestart();
 }
 
+void CloudManager::cancelAutomaticLanguageSwitch() {
+	++_languageChoiceGeneration;
+	if (_api && _switchingToLanguageRequest > 0) {
+		_api->request(_switchingToLanguageRequest).cancel();
+	}
+	_switchingToLanguageRequest = 0;
+	_switchingToLanguageId.clear();
+	_defaultChineseAttempt = -1;
+}
+
 void CloudManager::resetToDefault() {
+	cancelAutomaticLanguageSwitch();
 	performSwitch(DefaultLanguage());
 }
 
 void CloudManager::switchToLanguage(const QString &id) {
+	cancelAutomaticLanguageSwitch();
 	requestLanguageAndSwitch(id, false);
 }
 
 void CloudManager::switchWithWarning(const QString &id) {
+	cancelAutomaticLanguageSwitch();
 	requestLanguageAndSwitch(id, true);
 }
 
@@ -454,18 +467,28 @@ void CloudManager::sendSwitchingToLanguageRequest() {
 		_switchingToLanguageRequest = -1;
 		return;
 	}
+	const auto generation = _languageChoiceGeneration;
 	_api->request(_switchingToLanguageRequest).cancel();
 	_switchingToLanguageRequest = _api->request(MTPlangpack_GetLanguage(
 		MTP_string(Lang::CloudLangPackName()),
 		MTP_string(_switchingToLanguageId)
 	)).done([=](const MTPLangPackLanguage &result) {
+		if (generation != _languageChoiceGeneration) {
+			return;
+		}
 		_switchingToLanguageRequest = 0;
 		const auto isAutoChinese = (_defaultChineseAttempt > 0)
 			&& (_switchingToLanguageId
 				== DefaultChineseCandidate(_defaultChineseAttempt - 1));
+		if (isAutoChinese) {
+			_defaultChineseAttempt = -1;
+		}
 		_switchingToLanguageId = QString();
 		const auto language = Lang::ParseLanguage(result);
 		const auto finalize = [=] {
+			if (generation != _languageChoiceGeneration) {
+				return;
+			}
 			if (isAutoChinese || canApplyWithoutRestart(language.id)) {
 				performSwitchAndAddToRecent(language);
 			} else {
@@ -484,6 +507,9 @@ void CloudManager::sendSwitchingToLanguageRequest() {
 			}
 		});
 	}).fail([=](const MTP::Error &error) {
+		if (generation != _languageChoiceGeneration) {
+			return;
+		}
 		_switchingToLanguageRequest = 0;
 		const auto isAutoChinese = (_defaultChineseAttempt > 0)
 			&& (_switchingToLanguageId
@@ -505,6 +531,7 @@ void CloudManager::sendSwitchingToLanguageRequest() {
 }
 
 void CloudManager::switchToLanguage(const Language &data) {
+	cancelAutomaticLanguageSwitch();
 	if (_langpack.id() == data.id && data.id != u"#custom"_q) {
 		return;
 	} else if (!_api) {
@@ -602,6 +629,7 @@ void CloudManager::performSwitchToCustom() {
 }
 
 void CloudManager::switchToTestLanguage() {
+	cancelAutomaticLanguageSwitch();
 	const auto testLanguageId = (_langpack.id() == u"#TEST_X"_q)
 		? u"#TEST_0"_q
 		: u"#TEST_X"_q;

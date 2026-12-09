@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_chat_section.h"
 
+#include "api/api_report.h"
+
 #include "history/admin_log/history_admin_log_section.h"
 #include "history/view/controls/history_view_top_controls.h"
 #include "history/view/controls/history_view_bottom_controls.h"
@@ -3072,6 +3074,10 @@ void ChatWidget::reportSelectedMessages() {
 	}
 	auto ids = _inner->getSelectedIds();
 	if (ids.empty()) {
+		return;
+	}
+	if (ids.size() > Api::kMaxReportItems) {
+		controller()->showToast(tr::lng_report_selection_limit(tr::now));
 		return;
 	}
 	const auto done = _chooseForReport->callback;

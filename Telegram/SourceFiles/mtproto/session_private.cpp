@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/details/mtproto_dump_to_text.h"
 #include "mtproto/details/mtproto_rsa_public_key.h"
 #include "mtproto/session.h"
+#include "mtproto/facade.h"
 #include "mtproto/mtproto_response.h"
 #include "mtproto/mtproto_dc_options.h"
 #include "mtproto/connection_abstract.h"
@@ -2691,7 +2692,7 @@ void SessionPrivate::handleError(int errorCode) {
 	if (errorCode == -404) {
 		destroyTemporaryKey();
 	} else {
-		if (errorCode == -429) {
+		if (errorCode == -429 && isDownloadDcId(_shiftedDcId)) {
 			if (AyuSettings::downloadFloodBackoffEnabledAtomic()) {
 				constexpr auto kMinFloodRetryTimeout = 4000;
 				constexpr auto kMaxFloodRetryTimeout = 30000;

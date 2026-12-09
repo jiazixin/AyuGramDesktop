@@ -8,7 +8,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "menu/menu_item_download_files.h"
 
 #include "base/base_file_utilities.h"
+#include "base/flat_map.h"
 #include "base/flat_set.h"
+#include "base/timer.h"
 #include "base/unixtime.h"
 #include "core/application.h"
 #include "core/core_settings.h"
@@ -218,7 +220,8 @@ void CollectMedia(
 [[nodiscard]] QString ReserveUniqueFilePath(
 		const QString &folderPath,
 		const QString &fileName,
-		base::flat_set<QString> &usedPaths) {
+		base::flat_set<QString> &usedPaths,
+		base::flat_map<QString, int> &nextSuffix) {
 	const auto cleanDir = QDir::fromNativeSeparators(folderPath);
 	const auto normalizedDir = cleanDir.endsWith('/')
 		? cleanDir
@@ -227,14 +230,21 @@ void CollectMedia(
 	const auto stem = (extPos > 0) ? fileName.left(extPos) : fileName;
 	const auto ext = (extPos > 0) ? fileName.mid(extPos) : QString();
 	const auto basePath = normalizedDir + stem;
-	auto candidate = basePath + ext;
-	for (auto index = 2;; ++index) {
+	const auto counterKey = (basePath + ext).toLower();
+	auto &next = nextSuffix[counterKey];
+	if (next < 1) {
+		next = 1;
+	}
+	for (;; ++next) {
+		const auto candidate = (next == 1)
+			? (basePath + ext)
+			: (basePath + u" (%1)"_q.arg(next) + ext);
 		const auto key = candidate.toLower();
 		if (!usedPaths.contains(key) && !QFileInfo::exists(candidate)) {
 			usedPaths.emplace(key);
+			++next;
 			return candidate;
 		}
-		candidate = basePath + u" (%1)"_q.arg(index) + ext;
 	}
 }
 
@@ -286,7 +296,8 @@ void AddAction(
 	const auto weak = base::make_weak(controller);
 	const auto saveImages = [=](
 			const QString &folderPath,
-			const std::shared_ptr<base::flat_set<QString>> &usedPaths) {
+			const std::shared_ptr<base::flat_set<QString>> &usedPaths,
+			const std::shared_ptr<base::flat_map<QString, int>> &nextSuffix) {
 		if (photos.empty()) {
 			return;
 		}
@@ -353,7 +364,8 @@ void AddAction(
 			const auto targetPath = ReserveUniqueFilePath(
 				path,
 				ResolvePhotoFileName(when, photoIndex),
-				*usedPaths);
+				*usedPaths,
+				*nextSuffix);
 			const auto pendingKey = targetPath.toLower();
 			pendingPaths.emplace(pendingKey);
 			state->entries.push_back(PhotoSaveEntry{
@@ -366,17 +378,28 @@ void AddAction(
 		}
 
 		const auto photoCount = int(photos.size());
-		const auto pump = [=] {
+		const auto weakSession = base::make_weak(session);
+		const auto pumpState = [
+			weak,
+			weakSession,
+			photoCount,
+			customFolder,
+			shouldShowPhotoToast
+		](const std::shared_ptr<PhotoBatchState> &batch) {
 			constexpr auto kMaxConcurrentPhotos = 16;
-			const auto keepAlive = state;
-			if (state->pumping) {
-				state->pendingPump = true;
+			const auto keepAlive = batch;
+			if (!weakSession.get()) {
+				batch->lifetime.destroy();
 				return;
 			}
-			state->pumping = true;
+			if (batch->pumping) {
+				batch->pendingPump = true;
+				return;
+			}
+			batch->pumping = true;
 			const auto finishEntry = [&](PhotoSaveEntry &entry) {
 				if (entry.view && entry.view->saveToFile(entry.targetPath)) {
-					state->lastPath = entry.targetPath;
+					batch->lastPath = entry.targetPath;
 					if (entry.date > 0) {
 						auto f = QFile(entry.targetPath);
 						if (f.open(QIODevice::ReadWrite)) {
@@ -396,21 +419,21 @@ void AddAction(
 				}
 				entry.view.reset();
 				entry.finished = true;
-				++state->finishedCount;
+				++batch->finishedCount;
 			};
 
 			do {
-				state->pendingPump = false;
-				for (auto i = 0; i < state->nextToStart; ++i) {
-					auto &entry = state->entries[i];
+				batch->pendingPump = false;
+				for (auto i = 0; i < batch->nextToStart; ++i) {
+					auto &entry = batch->entries[i];
 					if (entry.started && !entry.finished && !entry.photo->loading()) {
-						--state->activeCount;
+						--batch->activeCount;
 						finishEntry(entry);
 					}
 				}
-				while (state->activeCount < kMaxConcurrentPhotos
-					&& state->nextToStart < int(state->entries.size())) {
-					auto &entry = state->entries[state->nextToStart++];
+				while (batch->activeCount < kMaxConcurrentPhotos
+					&& batch->nextToStart < int(batch->entries.size())) {
+					auto &entry = batch->entries[batch->nextToStart++];
 					entry.started = true;
 					entry.view = entry.photo->createMediaView();
 					if (!entry.view) {
@@ -421,39 +444,49 @@ void AddAction(
 					if (!entry.photo->loading()) {
 						finishEntry(entry);
 					} else {
-						++state->activeCount;
+						++batch->activeCount;
 					}
 				}
-			} while (state->pendingPump
-				&& state->finishedCount < int(state->entries.size()));
-			state->pumping = false;
-			if (state->finishedCount == int(state->entries.size())) {
-				if (shouldShowPhotoToast && !state->lastPath.isEmpty()) {
+			} while (batch->pendingPump
+				&& batch->finishedCount < int(batch->entries.size()));
+			batch->pumping = false;
+			if (batch->finishedCount == int(batch->entries.size())) {
+				if (shouldShowPhotoToast && !batch->lastPath.isEmpty()) {
 					if (const auto strong = weak.get()) {
 						ShowFolderSavedToast(
 							strong,
-							state->lastPath,
+							batch->lastPath,
 							photoCount,
 							customFolder,
 							true);
 					}
 				}
-				state->lifetime.destroy();
+				batch->lifetime.destroy();
 			}
 		};
 
-		pump();
+		pumpState(state);
 		if (state->finishedCount < int(state->entries.size())) {
 			session->downloaderTaskFinished(
-			) | rpl::on_next([=] {
-				pump();
+			) | rpl::on_next([state, pumpState] {
+				pumpState(state);
 			}, state->lifetime);
+			// Fallback poll in case all active loaders fail or are cancelled
+			// without emitting downloaderTaskFinished().
+			const auto fallbackTimer = state->lifetime.make_state<base::Timer>(
+				[weakState = std::weak_ptr<PhotoBatchState>(state), pumpState] {
+					if (const auto strong = weakState.lock()) {
+						pumpState(strong);
+					}
+				});
+			fallbackTimer->callEach(500);
 		}
 	};
 
 	const auto saveDocuments = [=](
 			const QString &folderPath,
-			const std::shared_ptr<base::flat_set<QString>> &usedPaths) {
+			const std::shared_ptr<base::flat_set<QString>> &usedPaths,
+			const std::shared_ptr<base::flat_map<QString, int>> &nextSuffix) {
 		if (documents.empty()) {
 			return;
 		}
@@ -466,6 +499,26 @@ void AddAction(
 		if (customFolder) {
 			QDir().mkpath(folderPath);
 		}
+		struct DeferredDocEntry {
+			not_null<DocumentData*> document;
+			std::shared_ptr<Data::DocumentMedia> view;
+			QString targetPath;
+			QString pendingKey;
+		};
+		struct DeferredDocState {
+			std::vector<DeferredDocEntry> entries;
+			rpl::lifetime lifetime;
+
+			~DeferredDocState() {
+				auto &pending = ActivePendingSavePaths();
+				for (const auto &entry : entries) {
+					if (!entry.pendingKey.isEmpty()) {
+						pending.remove(entry.pendingKey);
+					}
+				}
+			}
+		};
+		std::shared_ptr<DeferredDocState> deferred;
 		auto docIndex = 0;
 		auto anyLoading = false;
 		auto lastImmediatePath = QString();
@@ -481,7 +534,30 @@ void AddAction(
 				const auto targetPath = ReserveUniqueFilePath(
 					folderPath,
 					name,
-					*usedPaths);
+					*usedPaths,
+					*nextSuffix);
+				const auto normalizedTarget = QDir::fromNativeSeparators(
+					targetPath).toLower();
+				if (document->loading()
+					&& QDir::fromNativeSeparators(
+						document->loadingFilePath()).toLower()
+							!= normalizedTarget) {
+					// Avoid cancelling an active download to another destination;
+					// let it finish and copy the completed file asynchronously.
+					anyLoading = true;
+					document->permitLoadFromCloud();
+					if (!deferred) {
+						deferred = std::make_shared<DeferredDocState>();
+					}
+					ActivePendingSavePaths().emplace(normalizedTarget);
+					deferred->entries.push_back(DeferredDocEntry{
+						.document = document,
+						.view = document->createMediaView(),
+						.targetPath = targetPath,
+						.pendingKey = normalizedTarget,
+					});
+					continue;
+				}
 				const auto mediaView = document->createMediaView();
 				document->save(origin, targetPath);
 				if (document->loading()
@@ -500,6 +576,90 @@ void AddAction(
 				DocumentSaveClickHandler::SaveAndTrack(origin, document);
 			}
 		}
+		if (deferred && !deferred->entries.empty()) {
+			const auto weakSession = base::make_weak(session);
+			const auto checkDeferred = [weakSession](
+					const std::shared_ptr<DeferredDocState> &state) {
+				const auto keepAlive = state;
+				if (!weakSession.get()) {
+					state->lifetime.destroy();
+					return;
+				}
+				auto remaining = std::vector<DeferredDocEntry>();
+				for (auto &entry : state->entries) {
+					if (entry.document->loading()) {
+						remaining.push_back(std::move(entry));
+						continue;
+					}
+					const auto targetPath = entry.targetPath;
+					const auto pendingKey = entry.pendingKey;
+					if (entry.view && entry.view->loaded(true)) {
+						if (const auto bytes = entry.view->bytes();
+							!bytes.isEmpty()) {
+							crl::async([bytes, targetPath, pendingKey] {
+								if (!QFileInfo::exists(targetPath)) {
+									auto f = QFile(targetPath);
+									if (f.open(QIODevice::WriteOnly)) {
+										f.write(bytes);
+										f.close();
+									}
+								}
+								crl::on_main([pendingKey] {
+									ActivePendingSavePaths().remove(pendingKey);
+								});
+							});
+						} else {
+							const auto location = entry.document->location(true);
+							if (location.accessEnable()) {
+								const auto sourcePath = location.name();
+								if (!sourcePath.isEmpty()
+									&& QDir::fromNativeSeparators(
+										sourcePath).toLower() != pendingKey) {
+									crl::async([
+										sourcePath,
+										targetPath,
+										location,
+										pendingKey
+									] {
+										QFile::copy(sourcePath, targetPath);
+										crl::on_main([location, pendingKey] {
+											location.accessDisable();
+											ActivePendingSavePaths().remove(
+												pendingKey);
+										});
+									});
+								} else {
+									location.accessDisable();
+									ActivePendingSavePaths().remove(pendingKey);
+								}
+							} else {
+								ActivePendingSavePaths().remove(pendingKey);
+							}
+						}
+					} else {
+						ActivePendingSavePaths().remove(pendingKey);
+					}
+				}
+				state->entries = std::move(remaining);
+				if (state->entries.empty()) {
+					state->lifetime.destroy();
+				}
+			};
+			checkDeferred(deferred);
+			if (!deferred->entries.empty()) {
+				session->downloaderTaskFinished(
+				) | rpl::on_next([deferred, checkDeferred] {
+					checkDeferred(deferred);
+				}, deferred->lifetime);
+				const auto fallbackTimer = deferred->lifetime.make_state<base::Timer>(
+					[weakState = std::weak_ptr<DeferredDocState>(deferred), checkDeferred] {
+						if (const auto strong = weakState.lock()) {
+							checkDeferred(strong);
+						}
+					});
+				fallbackTimer->callEach(500);
+			}
+		}
 		if (customFolder
 			&& !anyLoading
 			&& !lastImmediatePath.isEmpty()
@@ -515,6 +675,7 @@ void AddAction(
 
 	const auto save = [=](const QString &folderPath) {
 		const auto usedPaths = std::make_shared<base::flat_set<QString>>();
+		const auto nextSuffix = std::make_shared<base::flat_map<QString, int>>();
 		for (const auto &entry : Core::App().downloadManager().loadingList()) {
 			if (!entry->done && !entry->path.isEmpty()) {
 				usedPaths->emplace(
@@ -524,8 +685,8 @@ void AddAction(
 		for (const auto &pending : ActivePendingSavePaths()) {
 			usedPaths->emplace(pending);
 		}
-		saveImages(folderPath, usedPaths);
-		saveDocuments(folderPath, usedPaths);
+		saveImages(folderPath, usedPaths, nextSuffix);
+		saveDocuments(folderPath, usedPaths, nextSuffix);
 		if (callback) {
 			callback();
 		}
@@ -572,7 +733,7 @@ void AddAction(
 	}
 
 	if (Core::App().settings().askDownloadPath()) {
-		menu->addAction(saveAsText, chooseFolderAndSave, icon);
+		menu->addAction(saveAsText, chooseFolderAndSave, &st::menuIconAddToFolder);
 	} else {
 		const auto defaultText = documents.empty()
 			? tr::lng_context_save_images_selected(tr::now)
@@ -580,7 +741,7 @@ void AddAction(
 		menu->addAction(defaultText, [=] {
 			save(QString());
 		}, icon);
-		menu->addAction(saveAsText, chooseFolderAndSave, icon);
+		menu->addAction(saveAsText, chooseFolderAndSave, &st::menuIconAddToFolder);
 	}
 }
 

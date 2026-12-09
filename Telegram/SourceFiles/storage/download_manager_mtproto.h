@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "data/data_file_origin.h"
+#include "storage/download_transport_load.h"
 #include "base/timer.h"
 #include "base/weak_ptr.h"
 
@@ -60,7 +61,11 @@ public:
 		return _taskFinished.events();
 	}
 
-	int changeRequestedAmount(MTP::DcId dcId, int index, int delta);
+	int changeRequestedAmount(
+		MTP::DcId dcId,
+		MTP::ShiftedDcId transport,
+		int index,
+		int delta);
 	void requestSucceeded(
 		MTP::DcId dcId,
 		int index,
@@ -127,6 +132,7 @@ private:
 	void killSessions(MTP::DcId dcId);
 
 	void resetGeneration();
+	void handleTransportError(MTP::ShiftedDcId transport, bool flooded);
 	void sessionTimedOut(MTP::DcId dcId, int index);
 	void sessionFlooded(MTP::DcId dcId, int index);
 	void removeSession(
@@ -139,6 +145,7 @@ private:
 	rpl::event_stream<> _taskFinished;
 	rpl::event_stream<DocumentId> _nonPremiumDelays;
 
+	DownloadTransportLoad _transportLoad;
 	base::flat_map<MTP::DcId, DcBalanceData> _balanceData;
 	base::Timer _resetGenerationTimer;
 
@@ -201,6 +208,7 @@ private:
 	struct RequestData {
 		int64 offset = 0;
 		mutable int sessionIndex = 0;
+		MTP::ShiftedDcId transport = 0;
 		int requestedInSession = 0;
 		crl::time sent = 0;
 
@@ -259,9 +267,12 @@ private:
 		mtpRequestId requestId);
 	bool cdnPartFailed(const MTP::Error &error, mtpRequestId requestId);
 
-	[[nodiscard]] mtpRequestId sendRequest(const RequestData &requestData);
+	[[nodiscard]] mtpRequestId sendRequest(
+		const RequestData &requestData,
+		MTP::ShiftedDcId transport);
 	void placeSentRequest(
 		mtpRequestId requestId,
+		MTP::ShiftedDcId transport,
 		const RequestData &requestData);
 	[[nodiscard]] RequestData finishSentRequest(
 		mtpRequestId requestId,

@@ -440,7 +440,8 @@ void AddDocumentActions(
 		not_null<Ui::PopupMenu*> menu,
 		not_null<DocumentData*> document,
 		HistoryItem *item,
-		not_null<ListWidget*> list) {
+		not_null<ListWidget*> list,
+		bool includeSave = true) {
 	if (document->loading()) {
 		menu->addAction(tr::lng_context_cancel_download(tr::now), [=] {
 			document->cancel();
@@ -526,7 +527,9 @@ void AddDocumentActions(
 				Menu::RateTranscribeCallbackFactory(item)));
 		}
 	}
-	AddSaveDocumentAction(menu, item, document, list);
+	if (includeSave) {
+		AddSaveDocumentAction(menu, item, document, list);
+	}
 	AddCopyFilename(
 		menu,
 		document,
@@ -1859,8 +1862,9 @@ void FillContextMenuItems(
 	AddTopMessageActions(result, request, list);
 	if (lnkPhoto && request.selectedItems.empty()) {
 		AddPhotoActions(result, lnkPhoto, item, list);
-	} else if (lnkDocument && request.selectedItems.empty()) {
-		AddDocumentActions(result, lnkDocument, item, list);
+	} else if (lnkDocument) {
+		AddDocumentActions(result, lnkDocument, item, list,
+			!request.overSelection || request.selectedItems.empty());
 	} else if (poll) {
 		const auto context = list->elementContext();
 		AddPollActions(

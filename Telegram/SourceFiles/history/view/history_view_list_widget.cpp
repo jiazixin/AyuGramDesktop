@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_item.h"
 #include "history/history_item_components.h"
 #include "history/history_item_helpers.h"
+#include "history/history_selection_range.h"
 #include "history/history_item_text.h"
 #include "history/history_streamed_drafts.h"
 #include "history/view/media/history_view_media.h"
@@ -1994,10 +1995,12 @@ void ListWidget::fetchShiftRangePage(
 					&& item->id < hiId) {
 					const auto wasSelected = isSelectedAsGroup(_selected, item);
 					const auto beforeSize = _selected.size();
-					changeSelectionAsGroup(
-						_selected,
-						item,
-						SelectAction::Select);
+					const auto group = owner.groups().find(item);
+					if (HistoryView::AlbumCrossesRange(group, loId, hiId)) {
+						changeSelection(_selected, item, SelectAction::Select);
+					} else {
+						changeSelectionAsGroup(_selected, item, SelectAction::Select);
+					}
 					if (int(_selected.size()) >= MaxSelectedItems) {
 						hitLimit = true;
 						break;
@@ -2152,28 +2155,15 @@ void ListWidget::selectShiftRange(
 	if (!_shiftSelectionAnchor) {
 		_shiftSelectionAnchor = anchor->fullId();
 	}
-	if (!asGroup
-		&& anchor->groupId()
-		&& anchor->groupId() == target->groupId()) {
-		if (const auto group = session().data().groups().find(target)) {
-			const auto anchorIt = ranges::find(group->items, not_null{ anchor });
-			const auto targetIt = ranges::find(group->items, target);
-			if (anchorIt != end(group->items) && targetIt != end(group->items)) {
-				const auto fromIt = std::min(anchorIt, targetIt);
-				const auto toIt = std::max(anchorIt, targetIt);
-				for (auto i = fromIt;; ++i) {
-					if (int(_selected.size()) >= MaxSelectedItems) {
-						break;
-					}
-					changeSelection(_selected, *i, SelectAction::Select);
-					if (i == toIt) {
-						break;
-					}
-				}
-				return;
-			}
-		}
-	}
+	const auto select = [&](not_null<HistoryItem*> item) {
+		HistoryView::SelectShiftRangeItem(item, not_null{ anchor }, target, asGroup, [&](auto member) {
+			return session().data().groups().find(member);
+		}, [&](auto member) {
+			changeSelection(_selected, member, SelectAction::Select);
+		}, [&](auto member) {
+			changeSelectionAsGroup(_selected, member, SelectAction::Select);
+		});
+	};
 	const auto viewForGroupOrItem = [&](not_null<HistoryItem*> item) -> Element* {
 		if (const auto view = viewForItem(item)) {
 			return view;
@@ -2196,37 +2186,12 @@ void ListWidget::selectShiftRange(
 			if (toIt < fromIt) {
 				std::swap(fromIt, toIt);
 			}
-			const auto targetGroupId = (!asGroup)
-				? target->groupId()
-				: MessageGroupId();
 			for (auto i = fromIt;; ++i) {
 				if (int(_selected.size()) >= MaxSelectedItems) {
 					break;
 				}
 				const auto item = (*i)->data();
-				if (targetGroupId && item->groupId() == targetGroupId) {
-					if (const auto group = session().data().groups().find(target)) {
-						const auto anchorAfterTarget = (anchor->position() > target->position());
-						for (const auto &other : group->items) {
-							if (int(_selected.size()) >= MaxSelectedItems) {
-								break;
-							}
-							const auto inRange = anchorAfterTarget
-								? (other->position() >= target->position())
-								: (other->position() <= target->position());
-							if (inRange) {
-								changeSelection(_selected, other, SelectAction::Select);
-							}
-						}
-					} else {
-						changeSelection(_selected, target, SelectAction::Select);
-					}
-				} else {
-					changeSelectionAsGroup(
-						_selected,
-						item,
-						SelectAction::Select);
-				}
+				select(item);
 				if (i == toIt) {
 					break;
 				}
@@ -2239,7 +2204,7 @@ void ListWidget::selectShiftRange(
 	if (tillPos < fromPos) {
 		std::swap(fromPos, tillPos);
 	}
-	const auto targetGroupId = (!asGroup) ? target->groupId() : MessageGroupId();
+
 	const auto from = _seenPositions.lower_bound(fromPos);
 	const auto till = _seenPositions.upper_bound(tillPos);
 	for (auto i = from; i != till; ++i) {
@@ -2250,42 +2215,11 @@ void ListWidget::selectShiftRange(
 			if (item == anchor || item == target) {
 				continue;
 			}
-			if (targetGroupId && item->groupId() == targetGroupId) {
-				changeSelection(_selected, item, SelectAction::Select);
-			} else {
-				changeSelectionAsGroup(_selected, item, SelectAction::Select);
-			}
+			select(item);
 		}
 	}
-	if (isSelectedAsGroup(_selected, anchor) || anchor->groupId() != target->groupId()) {
-		changeSelectionAsGroup(_selected, anchor, SelectAction::Select);
-	} else {
-		changeSelection(_selected, anchor, SelectAction::Select);
-	}
-	if (asGroup) {
-		changeSelectionAsGroup(_selected, target, SelectAction::Select);
-	} else if (targetGroupId) {
-		if (const auto group = session().data().groups().find(target)) {
-			const auto anchorAfterTarget = (anchor->position() > target->position());
-			for (const auto &other : group->items) {
-				if (int(_selected.size()) >= MaxSelectedItems) {
-					break;
-				}
-				const auto inRange = anchorAfterTarget
-					? (other->position() >= target->position()
-						&& other->position() <= anchor->position())
-					: (other->position() <= target->position()
-						&& other->position() >= anchor->position());
-				if (inRange) {
-					changeSelection(_selected, other, SelectAction::Select);
-				}
-			}
-		} else {
-			changeSelection(_selected, target, SelectAction::Select);
-		}
-	} else {
-		changeSelection(_selected, target, SelectAction::Select);
-	}
+	select(anchor);
+	select(target);
 
 	const auto fetchTarget = _delegate->listShiftRangeFetchTarget();
 	if (fetchTarget
@@ -2295,25 +2229,9 @@ void ListWidget::selectShiftRange(
 		&& IsServerMsgId(target->id)) {
 		const auto loId = std::min(anchor->id, target->id);
 		const auto hiId = std::max(anchor->id, target->id);
-		auto fetchLoId = loId;
-		auto fetchHiId = hiId;
-		if (targetGroupId) {
-			if (const auto group = session().data().groups().find(target)) {
-				for (const auto &other : group->items) {
-					if (!IsServerMsgId(other->id)) {
-						continue;
-					}
-					if (target->id == hiId && other->id < fetchHiId) {
-						fetchHiId = other->id;
-					} else if (target->id == loId && other->id > fetchLoId) {
-						fetchLoId = other->id;
-					}
-				}
-			}
-		}
-		if (fetchLoId.bare + 1 < fetchHiId.bare
+		if (loId.bare + 1 < hiId.bare
 			&& int(_selected.size()) < MaxSelectedItems) {
-			fetchShiftRange(fetchTarget, fetchLoId, fetchHiId);
+			fetchShiftRange(fetchTarget, loId, hiId);
 		}
 	}
 }
@@ -6674,6 +6592,7 @@ void ListWidget::changeAccessibilitySelection(
 	if (selecting && (!_selectEnabled || hasSelectRestriction())) {
 		return;
 	}
+	cancelShiftRangeFetch();
 	// Detect the change by container size, not by the group membership
 	// flip: deselecting a partially selected album really mutates the
 	// selection while isSelectedAsGroup() stays false both before and

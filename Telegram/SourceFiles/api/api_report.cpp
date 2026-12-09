@@ -101,21 +101,17 @@ auto CreateReportMessagesOrStoriesCallback(
 	return [=](
 			Data::ReportInput reportInput,
 			Fn<void(ReportResult)> done) {
-		constexpr auto kMaxReportIds = 100;
+		const auto count = reportInput.ids.size() + reportInput.stories.size();
+		if (count > kMaxReportItems) {
+			done({ .error = tr::lng_report_selection_limit(tr::now) });
+			return;
+		}
 		auto apiIds = QVector<MTPint>();
-		apiIds.reserve(std::min(
-			int(reportInput.ids.size() + reportInput.stories.size()),
-			kMaxReportIds));
+		apiIds.reserve(int(count));
 		for (const auto &id : reportInput.ids) {
-			if (int(apiIds.size()) >= kMaxReportIds) {
-				break;
-			}
 			apiIds.push_back(MTP_int(id));
 		}
 		for (const auto &story : reportInput.stories) {
-			if (int(apiIds.size()) >= kMaxReportIds) {
-				break;
-			}
 			apiIds.push_back(MTP_int(story));
 		}
 

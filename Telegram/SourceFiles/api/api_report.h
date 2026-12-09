@@ -22,6 +22,8 @@ struct ReportInput;
 
 namespace Api {
 
+inline constexpr auto kMaxReportItems = 100;
+
 struct ReportResult final {
 	using Id = QByteArray;
 	struct Option final {
